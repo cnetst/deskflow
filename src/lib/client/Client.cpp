@@ -26,6 +26,7 @@
 #include "deskflow/StreamChunker.h"
 #include "deskflow/ipc/CoreIpc.h"
 #include "net/IDataSocket.h"
+#include "net/IListenSocket.h"
 #include "net/ISocketFactory.h"
 #include "net/SecureSocket.h"
 #include "net/TCPSocket.h"
@@ -76,6 +77,7 @@ Client::~Client()
   m_events->removeHandler(EventTypes::ComputerSuspend, getEventTarget());
   m_events->removeHandler(EventTypes::ComputerResume, getEventTarget());
 
+  cleanupListen();
   cleanupTimer();
   cleanupComputer();
   cleanupConnecting();
@@ -140,6 +142,41 @@ void Client::connect(size_t addressIndex)
   }
 }
 
+void Client::listen(const NetworkAddress &listenAddress)
+{
+  if (m_listen != nullptr) {
+    return;
+  }
+  if (&m_listenAddress != &listenAddress) {
+    m_listenAddress = listenAddress;
+  }
+  if (m_suspended) {
+    m_listenOnResume = true;
+    return;
+  }
+
+  auto securityLevel = m_useSecureNetwork ? SecurityLevel::PeerAuth : SecurityLevel::PlainText;
+
+  try {
+    m_listenAddress.resolve();
+    m_listen = m_socketFactory->createListen(ARCH->getAddrFamily(m_listenAddress.getAddress()), securityLevel);
+    m_events->addHandler(EventTypes::ListenSocketConnecting, m_listen->getEventTarget(), [this](const auto &) {
+      handleServerConnecting();
+    });
+    m_listen->bind(m_listenAddress);
+    LOG_INFO(
+        "listening for server on %s:%i",
+        m_listenAddress.getHostname().empty() ? "0.0.0.0" : m_listenAddress.getHostname().c_str(),
+        m_listenAddress.getPort()
+    );
+    ipcSendConnectionState(deskflow::core::ConnectionState::Listening);
+  } catch (BaseException &e) {
+    cleanupListen();
+    LOG_WARN("failed to listen for server: %s", e.what());
+    sendConnectionFailedEvent(e.what());
+  }
+}
+
 void Client::disconnect(const char *msg)
 {
   cleanup();
@@ -184,6 +221,11 @@ bool Client::isConnected() const
 bool Client::isConnecting() const
 {
   return (m_timer != nullptr);
+}
+
+bool Client::isListening() const
+{
+  return (m_listen != nullptr);
 }
 
 NetworkAddress Client::getServerAddress() const
@@ -400,6 +442,13 @@ void Client::sendClipboard(ClipboardID id)
 
     // save new time
     m_timeClipboard[id] = clipboard.getTime();
+    // Skip duplicate selection clipboard payload when identical to primary clipboard.
+    if (id == kClipboardSelection && !m_dataClipboard[kClipboardClipboard].empty() &&
+        data == m_dataClipboard[kClipboardClipboard]) {
+      m_sentClipboard[id] = true;
+      m_dataClipboard[id] = data;
+      return;
+    }
     // save and send data if different or not yet sent
     if (!m_sentClipboard[id] || data != m_dataClipboard[id]) {
       m_sentClipboard[id] = true;
@@ -498,10 +547,10 @@ bool Client::setupComputer(int16_t protocolMinor)
   return m_server != nullptr;
 }
 
-void Client::setupTimer()
+void Client::setupTimer(double timeout)
 {
   assert(m_timer == nullptr);
-  m_timer = m_events->newOneShotTimer(2.0, nullptr);
+  m_timer = m_events->newOneShotTimer(timeout, nullptr);
   m_events->addHandler(EventTypes::Timer, m_timer, [this](const auto &) { handleConnectTimeout(); });
 }
 
@@ -514,12 +563,23 @@ void Client::cleanup()
   cleanupConnection();
 }
 
+void Client::cleanupListen()
+{
+  if (m_listen != nullptr) {
+    m_events->removeHandler(EventTypes::ListenSocketConnecting, m_listen->getEventTarget());
+    delete m_listen;
+    m_listen = nullptr;
+  }
+}
+
 void Client::cleanupConnecting()
 {
   if (m_stream != nullptr) {
     m_events->removeHandler(EventTypes::DataSocketConnected, m_stream->getEventTarget());
     m_events->removeHandler(EventTypes::DataSocketSecureConnected, m_stream->getEventTarget());
     m_events->removeHandler(EventTypes::DataSocketConnectionFailed, m_stream->getEventTarget());
+    m_events->removeHandler(EventTypes::SocketDisconnected, m_stream->getEventTarget());
+    m_events->removeHandler(EventTypes::StreamInputShutdown, m_stream->getEventTarget());
   }
 }
 
@@ -566,6 +626,63 @@ void Client::cleanupStream()
   m_stream = nullptr;
 }
 
+void Client::handleServerConnecting()
+{
+  if (m_listen == nullptr) {
+    return;
+  }
+
+  auto socket = m_listen->accept();
+  if (!socket) {
+    return;
+  }
+
+  LOG_INFO("accepted incoming server connection");
+
+  // Drop any existing/stale server session so a reconnecting server takes over immediately
+  if (m_stream != nullptr) {
+    LOG_DEBUG("replacing existing server connection");
+    cleanupTimer();
+    cleanupComputer();
+    cleanupConnecting();
+    cleanupConnection();
+  }
+
+  auto *rawSocket = socket.release();
+  m_stream = new PacketStreamFilter(m_events, rawSocket, true);
+
+  if (m_useSecureNetwork) {
+    m_events->addHandler(EventTypes::DataSocketSecureConnected, m_stream->getEventTarget(), [this](const auto &) {
+      handleConnected();
+    });
+    m_events->addHandler(EventTypes::DataSocketConnectionFailed, m_stream->getEventTarget(), [this](const auto &e) {
+      delete static_cast<IDataSocket::ConnectionFailedInfo *>(e.getData());
+      handleAcceptedConnectionFailed();
+    });
+    m_events->addHandler(EventTypes::SocketDisconnected, m_stream->getEventTarget(), [this](const auto &) {
+      handleAcceptedConnectionFailed();
+    });
+    m_events->addHandler(EventTypes::StreamInputShutdown, m_stream->getEventTarget(), [this](const auto &) {
+      handleAcceptedConnectionFailed();
+    });
+    setupTimer(10.0);
+  } else {
+    setupTimer(10.0);
+    handleConnected();
+  }
+}
+
+void Client::handleAcceptedConnectionFailed()
+{
+  cleanupTimer();
+  cleanupConnecting();
+  cleanupStream();
+  LOG_WARN("incoming server connection failed before handshake completed");
+  if (m_listen != nullptr) {
+    ipcSendConnectionState(deskflow::core::ConnectionState::Listening);
+  }
+}
+
 void Client::handleConnected()
 {
   LOG_VERBOSE("connected, waiting for hello");
@@ -577,6 +694,10 @@ void Client::handleConnected()
     m_ownClipboard[id] = false;
     m_sentClipboard[id] = false;
     m_timeClipboard[id] = 0;
+  }
+
+  if (m_stream != nullptr && m_stream->isReady()) {
+    m_events->addEvent(Event(EventTypes::StreamInputReady, m_stream->getEventTarget()));
   }
 }
 
@@ -599,6 +720,10 @@ void Client::handleConnectTimeout()
   cleanupConnection();
   cleanupStream();
   LOG_VERBOSE("connection timed out");
+  if (m_listen != nullptr) {
+    ipcSendConnectionState(deskflow::core::ConnectionState::Listening);
+    return;
+  }
   sendConnectionFailedEvent("Timed out");
 }
 
@@ -657,11 +782,8 @@ void Client::handleClipboardGrabbed(const Event &event)
   m_sentClipboard[info->m_id] = false;
   m_timeClipboard[info->m_id] = 0;
 
-  // if we're not the active computer then send the clipboard now,
-  // otherwise we'll wait until we leave.
-  if (!m_active) {
-    sendClipboard(info->m_id);
-  }
+  // Push clipboard changes to server immediately instead of waiting until leaving the computer.
+  sendClipboard(info->m_id);
 }
 
 void Client::handleHello()
@@ -736,9 +858,12 @@ void Client::handleSuspend()
   if (!m_suspended) {
     LOG_INFO("suspend");
     m_suspended = true;
+    bool wasListening = (m_listen != nullptr);
     bool wasConnected = isConnected();
+    cleanupListen();
     disconnect(nullptr);
-    m_connectOnResume = wasConnected;
+    m_listenOnResume = wasListening;
+    m_connectOnResume = !wasListening && wasConnected;
   }
 }
 
@@ -747,7 +872,10 @@ void Client::handleResume()
   if (m_suspended) {
     LOG_INFO("resume");
     m_suspended = false;
-    if (m_connectOnResume) {
+    if (m_listenOnResume) {
+      m_listenOnResume = false;
+      listen(m_listenAddress);
+    } else if (m_connectOnResume) {
       m_connectOnResume = false;
       connect();
     }

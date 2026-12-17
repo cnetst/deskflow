@@ -107,6 +107,7 @@ private:
   NetworkAddress getAddress(const NetworkAddress &address) const;
 
   bool m_suspended = false;
+  bool m_remoteClientMode = false;
   Server *m_server = nullptr;
   ServerState m_serverState = ServerState::Uninitialized;
   deskflow::Computer *m_serverComputer = nullptr;
@@ -114,6 +115,7 @@ private:
   ClientListener *m_listener = nullptr;
   EventQueueTimer *m_timer = nullptr;
   NetworkAddress *m_deskflowAddress = nullptr;
+  NetworkAddress *m_remoteClientAddress = nullptr;
   std::string m_name;
   std::shared_ptr<deskflow::server::Config> m_config;
 };

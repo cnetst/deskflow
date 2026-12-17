@@ -415,18 +415,20 @@ void MainWindow::startCore()
     return;
   }
 
-  // Invalid client settings
-  if (m_coreProcess.mode() == CoreMode::Client && Settings::value(Settings::Client::RemoteHost).toString().isEmpty()) {
-    qDebug().noquote() << "skipping core start, undefined remotehost";
+  // Invalid server target client in reverse connection mode
+  if (m_coreProcess.mode() == CoreMode::Server &&
+      Settings::value(Settings::Server::RemoteClient).toString().trimmed().isEmpty()) {
+    qDebug().noquote() << "skipping core start, undefined remote client host";
     return;
   }
 
-  // Save current IP state when server starts
-  if (m_coreProcess.mode() == CoreMode::Server && Settings::value(Settings::Core::Interface).toString().isEmpty()) {
+  // Save current IP state when client starts listening
+  if (m_coreProcess.mode() == CoreMode::Client && Settings::value(Settings::Core::Interface).toString().isEmpty()) {
     m_serverStartIPs = NetworkMonitor::validAddresses();
     m_serverStartSuggestedIP = m_serverStartIPs.isEmpty() ? "" : m_serverStartIPs.first();
   }
 
+  saveSettings();
   m_actionStartCore->setVisible(false);
   m_actionRestartCore->setVisible(true);
   m_coreProcess.start();
@@ -549,13 +551,13 @@ void MainWindow::updateModeControls()
   toggleCanRunCore(canRunCore());
 
   ui->lblIpAddresses->setVisible(
-      (isClient && !Settings::value(Settings::Core::Interface).toString().isEmpty()) || isServer
+      (isServer && !Settings::value(Settings::Core::Interface).toString().isEmpty()) || isClient
   );
 
   if (ui->lblIpAddresses->isVisible())
     updateNetworkInfo();
 
-  if (isServer) {
+  if (isClient) {
     m_networkMonitor->startMonitoring();
   } else {
     m_networkMonitor->stopMonitoring();
@@ -576,15 +578,15 @@ void MainWindow::updateModeControlLabels()
   QIcon stopIcon;
 
   if (isServer) {
-    startText = tr("Start");
-    stopText = tr("Stop");
-    startIcon = QIcon::fromTheme(QStringLiteral("system-run"));
-    stopIcon = QIcon::fromTheme(QIcon::ThemeIcon::ProcessStop);
-  } else {
     startText = tr("Connect");
     stopText = tr("Disconnect");
     startIcon = QIcon::fromTheme(QStringLiteral("network-connect"));
     stopIcon = QIcon::fromTheme(QStringLiteral("network-disconnect"));
+  } else {
+    startText = tr("Start");
+    stopText = tr("Stop");
+    startIcon = QIcon::fromTheme(QStringLiteral("system-run"));
+    stopIcon = QIcon::fromTheme(QIcon::ThemeIcon::ProcessStop);
   }
 
   m_actionStartCore->setText(startText);
@@ -616,7 +618,7 @@ void MainWindow::updateNetworkInfo()
     return;
   }
 
-  if (mode == CoreMode::Server)
+  if (mode == CoreMode::Client)
     updateIpLabel(NetworkMonitor::validAddresses());
   else
     updateIpLabel({Settings::value(Settings::Core::Interface).toString()});
@@ -720,10 +722,10 @@ void MainWindow::applyConfig()
     setWindowTitle(kAppName);
   }
 
-  const auto host = Settings::value(Settings::Client::RemoteHost).toString();
+  const auto host = Settings::value(Settings::Server::RemoteClient).toString();
   QSignalBlocker hostnameBlocker(ui->cbHostname);
   ui->cbHostname->clear();
-  ui->cbHostname->addItems(Settings::value(Settings::Client::RecentRemoteHosts).toStringList());
+  ui->cbHostname->addItems(Settings::value(Settings::Server::RecentRemoteClients).toStringList());
   if (!host.isEmpty())
     ui->cbHostname->setCurrentText(host);
 
@@ -745,8 +747,8 @@ void MainWindow::saveSettings() const
   } else if (ui->rbModeServer->isChecked()) {
     Settings::setValue(Settings::Core::CoreMode, Settings::CoreMode::Server);
   }
-  if (!ui->cbHostname->currentText().isEmpty()) {
-    Settings::setValue(Settings::Client::RemoteHost, ui->cbHostname->currentText());
+  if (!ui->cbHostname->currentText().trimmed().isEmpty()) {
+    Settings::setValue(Settings::Server::RemoteClient, ui->cbHostname->currentText().trimmed());
   }
   Settings::save();
 }
@@ -1018,16 +1020,16 @@ void MainWindow::coreConnectionStateChanged(ConnectionState state)
   if (state != ConnectionState::Connected) {
     secureSocket(false);
   } else {
-    if (m_coreProcess.mode() == CoreMode::Client) {
-      if (const auto host = ui->cbHostname->currentText(); !host.isEmpty()) {
-        QStringList recentHosts = Settings::value(Settings::Client::RecentRemoteHosts).toStringList();
+    if (m_coreProcess.mode() == CoreMode::Server) {
+      if (const auto host = ui->cbHostname->currentText().trimmed(); !host.isEmpty()) {
+        QStringList recentHosts = Settings::value(Settings::Server::RecentRemoteClients).toStringList();
         if (recentHosts.isEmpty() || recentHosts.first() != host) {
           recentHosts.removeAll(host);
           recentHosts.prepend(host);
           while (recentHosts.size() > 10) {
             recentHosts.removeLast();
           }
-          Settings::setValue(Settings::Client::RecentRemoteHosts, recentHosts);
+          Settings::setValue(Settings::Server::RecentRemoteClients, recentHosts);
           QSignalBlocker hostnameBlocker(ui->cbHostname);
           ui->cbHostname->clear();
           ui->cbHostname->addItems(recentHosts);
@@ -1271,12 +1273,13 @@ void MainWindow::toggleCanRunCore(bool enableButtons)
 
 void MainWindow::remoteHostChanged(const QString &newRemoteHost)
 {
-  m_coreProcess.setAddress(newRemoteHost);
-  toggleCanRunCore(!newRemoteHost.isEmpty() && ui->rbModeClient->isChecked());
-  if (newRemoteHost.isEmpty()) {
-    Settings::setValue(Settings::Client::RemoteHost);
+  const auto trimmed = newRemoteHost.trimmed();
+  m_coreProcess.setAddress(trimmed);
+  toggleCanRunCore(!trimmed.isEmpty() && ui->rbModeServer->isChecked());
+  if (trimmed.isEmpty()) {
+    Settings::setValue(Settings::Server::RemoteClient);
   } else {
-    Settings::setValue(Settings::Client::RemoteHost, newRemoteHost);
+    Settings::setValue(Settings::Server::RemoteClient, trimmed);
   }
 }
 
@@ -1370,5 +1373,5 @@ bool MainWindow::canRunCore() const
   const auto mode = m_coreProcess.mode();
   const bool isServer = mode == Settings::CoreMode::Server;
   const bool isClient = mode == Settings::CoreMode::Client;
-  return ((isServer || isClient) && (isClient && !ui->cbHostname->currentText().isEmpty()) || isServer);
+  return isClient || (isServer && !ui->cbHostname->currentText().trimmed().isEmpty());
 }

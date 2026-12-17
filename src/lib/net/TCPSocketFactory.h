@@ -18,7 +18,7 @@ class SocketMultiplexer;
 class TCPSocketFactory : public ISocketFactory
 {
 public:
-  TCPSocketFactory(IEventQueue *events, SocketMultiplexer *socketMultiplexer);
+  TCPSocketFactory(IEventQueue *events, SocketMultiplexer *socketMultiplexer, bool reverseTlsRole = false);
   ~TCPSocketFactory() override = default;
 
   // ISocketFactory overrides
@@ -34,4 +34,5 @@ public:
 private:
   IEventQueue *m_events;
   SocketMultiplexer *m_socketMultiplexer;
+  bool m_reverseTlsRole = false;
 };

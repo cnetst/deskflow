@@ -90,25 +90,35 @@ void StatusBar::setStatus(ConnectionState connectionState, ProcessState processS
         using enum ConnectionState;
 
         case Listening: {
+          setSecurityIconVisible(true);
           if (isServer) {
-            setSecurityIconVisible(true);
             m_lblStatus->setText(tr("%1 is waiting for clients").arg(kAppName));
+          } else {
+            m_lblStatus->setText(tr("%1 is waiting for server").arg(kAppName));
           }
           break;
         }
 
         case Connecting:
-          updateTimerLabel();
-          if (Settings::value(Settings::Client::DynamicConnectionRetry).toBool())
-            m_retryTimer->start();
+          if (isServer) {
+            const auto target = Settings::value(Settings::Server::RemoteClient).toString();
+            if (!target.isEmpty()) {
+              m_lblStatus->setText(tr("%1 is connecting to %2...").arg(kAppName, target));
+            } else {
+              m_lblStatus->setText(tr("%1 is connecting...").arg(kAppName));
+            }
+          } else {
+            updateTimerLabel();
+            if (Settings::value(Settings::Client::DynamicConnectionRetry).toBool())
+              m_retryTimer->start();
+          }
           break;
 
         case Connected: {
           setSecurityIconVisible(true);
           m_connectionInterval = -1;
           if (!isServer) {
-            m_lblStatus->setText(tr("%1 is connected as client of %2")
-                                     .arg(kAppName, Settings::value(Settings::Client::RemoteHost).toString()));
+            m_lblStatus->setText(tr("%1 is connected to server").arg(kAppName));
           }
           break;
         }
@@ -125,7 +135,12 @@ void StatusBar::setStatus(ConnectionState connectionState, ProcessState processS
 void StatusBar::setServerClients(const QStringList &clients)
 {
   if (clients.isEmpty()) {
-    m_lblStatus->setText(tr("%1 is waiting for clients").arg(kAppName));
+    const auto target = Settings::value(Settings::Server::RemoteClient).toString();
+    if (!target.isEmpty()) {
+      m_lblStatus->setText(tr("%1 is connecting to %2...").arg(kAppName, target));
+    } else {
+      m_lblStatus->setText(tr("%1 is waiting for clients").arg(kAppName));
+    }
     m_lblStatus->setToolTip("");
     return;
   }

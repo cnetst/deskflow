@@ -12,7 +12,9 @@
 #include "arch/Arch.h"
 #include "base/IEventQueue.h"
 #include "base/Log.h"
+#include "common/Settings.h"
 #include "deskflow/PacketStreamFilter.h"
+#include "deskflow/ipc/CoreIpc.h"
 #include "net/IDataSocket.h"
 #include "net/IListenSocket.h"
 #include "net/ISocketFactory.h"
@@ -20,33 +22,40 @@
 #include "server/ClientProxy.h"
 #include "server/ClientProxyUnknown.h"
 
+#include <memory>
+
 //
 // ClientListener
 //
 
 ClientListener::ClientListener(
     const NetworkAddress &address, std::unique_ptr<ISocketFactory> socketFactory, IEventQueue *events,
-    SecurityLevel securityLevel
+    SecurityLevel securityLevel, bool activeConnect
 )
     : m_socketFactory{std::move(socketFactory)},
       m_events(events),
       m_securityLevel(securityLevel),
-      m_address(address)
+      m_address(address),
+      m_activeConnect(activeConnect)
 {
   assert(m_socketFactory != nullptr);
 
-  try {
-    start();
-  } catch (SocketAddressInUseException &) {
-    cleanupListenSocket();
-    m_socketFactory.reset();
-    throw;
-  } catch (BaseException &) {
-    cleanupListenSocket();
-    m_socketFactory.reset();
-    throw;
+  if (!m_activeConnect) {
+    try {
+      start();
+    } catch (SocketAddressInUseException &) {
+      cleanupListenSocket();
+      m_socketFactory.reset();
+      throw;
+    } catch (BaseException &) {
+      cleanupListenSocket();
+      m_socketFactory.reset();
+      throw;
+    }
+    LOG_VERBOSE("listening for clients");
+  } else {
+    LOG_INFO("reverse connection enabled; target client '%s:%d'", m_address.getHostname().c_str(), m_address.getPort());
   }
-  LOG_VERBOSE("listening for clients");
 }
 
 ClientListener::~ClientListener()
@@ -59,6 +68,20 @@ void ClientListener::setServer(Server *server)
 {
   assert(server != nullptr);
   m_server = server;
+  if (m_activeConnect && !m_stopped) {
+    scheduleReconnect(0.05);
+  }
+}
+
+void ClientListener::notifyClientDisconnected()
+{
+  if (!m_activeConnect || m_stopped) {
+    return;
+  }
+  if (m_server != nullptr && m_server->getNumClients() == 0) {
+    ipcSendConnectionState(deskflow::core::ConnectionState::Connecting);
+    scheduleReconnect(2.0);
+  }
 }
 
 ClientProxy *ClientListener::getNextClient()
@@ -89,6 +112,10 @@ void ClientListener::start()
 void ClientListener::stop()
 {
   using enum EventTypes;
+  m_stopped = true;
+  cancelConnectTimer();
+  cancelReconnectTimer();
+  m_outboundSocket = nullptr;
   LOG_VERBOSE("stop listening for clients");
 
   // discard already connected clients
@@ -107,8 +134,10 @@ void ClientListener::stop()
     client = getNextClient();
   }
 
-  m_events->removeHandler(ListenSocketConnecting, m_listen);
-  cleanupListenSocket();
+  if (m_listen != nullptr) {
+    m_events->removeHandler(ListenSocketConnecting, m_listen);
+    cleanupListenSocket();
+  }
   cleanupClientSockets();
 }
 
@@ -158,7 +187,7 @@ void ClientListener::handleClientAccepted(IDataSocket *socket)
   LOG_INFO("accepted client connection");
 
   // filter socket messages, including a packetizing filter
-  deskflow::IStream *stream = new PacketStreamFilter(m_events, socket, false);
+  deskflow::IStream *stream = new PacketStreamFilter(m_events, socket, m_activeConnect);
   assert(m_server != nullptr);
 
   // create proxy for unknown client
@@ -172,13 +201,16 @@ void ClientListener::handleClientAccepted(IDataSocket *socket)
   });
   m_events->addHandler(EventTypes::ClientProxyUnknownFailure, client, [this, client](const auto &) {
     auto *filter = dynamic_cast<StreamFilter *>(client->getStream());
-    IDataSocket *socket = nullptr;
+    IDataSocket *rawSocket = nullptr;
     if (filter && !filter->adoptedStream()) {
-      socket = dynamic_cast<IDataSocket *>(filter->getStream());
+      rawSocket = dynamic_cast<IDataSocket *>(filter->getStream());
     }
     removeUnknownClient(client);
-    if (socket) {
-      removeClientSocket(socket);
+    if (rawSocket) {
+      removeClientSocket(rawSocket);
+    }
+    if (m_activeConnect && !m_stopped) {
+      scheduleReconnect(2.0);
     }
   });
 }
@@ -219,12 +251,170 @@ void ClientListener::handleClientDisconnected(ClientProxy *client)
 
       // pull out the socket before deleting the client so
       // we know which socket we no longer need
-      auto *socket = static_cast<IDataSocket *>(client->getStream());
+      auto *socket = m_activeConnect ? nullptr : static_cast<IDataSocket *>(client->getStream());
       delete client;
-      removeClientSocket(socket);
+      if (socket != nullptr) {
+        removeClientSocket(socket);
+      }
+      if (m_activeConnect && !m_stopped) {
+        scheduleReconnect(2.0);
+      }
 
       break;
     }
+  }
+}
+
+void ClientListener::connectToClient()
+{
+  if (!m_activeConnect || m_stopped || m_outboundSocket != nullptr || !m_newClients.empty()) {
+    return;
+  }
+  if (m_server != nullptr && m_server->getNumClients() > 0) {
+    return;
+  }
+
+  try {
+    // re-resolve client hostname on every attempt so internal DNS IP updates take effect automatically
+    m_address.resolve();
+    if (m_address.getAddress() == nullptr) {
+      LOG_WARN("failed to resolve client address '%s'", m_address.getHostname().c_str());
+      scheduleReconnect(2.0);
+      return;
+    }
+
+    LOG_INFO(
+        "connecting to client '%s' (%s:%i)", m_address.getHostname().c_str(),
+        ARCH->addrToString(m_address.getAddress()).c_str(), m_address.getPort()
+    );
+    ipcSendConnectionState(deskflow::core::ConnectionState::Connecting);
+
+    IDataSocket *socket = m_socketFactory->create(ARCH->getAddrFamily(m_address.getAddress()), m_securityLevel);
+    if (const auto bindIface = Settings::value(Settings::Core::Interface).toString(); !bindIface.isEmpty()) {
+      NetworkAddress bindAddress(bindIface.toStdString());
+      bindAddress.resolve();
+      socket->bind(bindAddress);
+    }
+
+    m_outboundSocket = socket;
+    m_clientSockets.insert(socket);
+
+    if (m_securityLevel == SecurityLevel::PlainText) {
+      m_events->addHandler(EventTypes::DataSocketConnected, socket->getEventTarget(), [this, socket](const auto &) {
+        handleOutboundConnected(socket);
+      });
+    } else {
+      m_events->addHandler(EventTypes::ClientListenerAccepted, socket->getEventTarget(), [this, socket](const auto &) {
+        handleOutboundConnected(socket);
+      });
+      m_events->addHandler(
+          EventTypes::ClientListenerDisconnectedOnAccept, socket->getEventTarget(),
+          [this, socket](const auto &) { handleOutboundFailed(socket, "TLS handshake failed"); }
+      );
+    }
+
+    m_events->addHandler(
+        EventTypes::DataSocketConnectionFailed, socket->getEventTarget(), [this, socket](const auto &e) {
+          std::unique_ptr<IDataSocket::ConnectionFailedInfo> info(
+              static_cast<IDataSocket::ConnectionFailedInfo *>(e.getData())
+          );
+          handleOutboundFailed(socket, info ? info->m_what : "connection failed");
+        }
+    );
+    m_events->addHandler(EventTypes::SocketDisconnected, socket->getEventTarget(), [this, socket](const auto &) {
+      handleOutboundFailed(socket, "disconnected before handshake completed");
+    });
+
+    cancelConnectTimer();
+    m_connectTimer = m_events->newOneShotTimer(5.0, nullptr);
+    m_events->addHandler(EventTypes::Timer, m_connectTimer, [this](const auto &) { handleOutboundTimeout(); });
+
+    socket->connect(m_address);
+  } catch (BaseException &e) {
+    LOG_WARN("failed to connect to client '%s:%d': %s", m_address.getHostname().c_str(), m_address.getPort(), e.what());
+    if (m_outboundSocket != nullptr) {
+      auto *socket = m_outboundSocket;
+      m_outboundSocket = nullptr;
+      removeClientSocket(socket);
+    }
+    cancelConnectTimer();
+    scheduleReconnect(2.0);
+  }
+}
+
+void ClientListener::handleOutboundConnected(IDataSocket *socket)
+{
+  if (m_outboundSocket != socket) {
+    return;
+  }
+
+  cancelConnectTimer();
+  m_outboundSocket = nullptr;
+  m_clientSockets.erase(socket);
+  m_events->removeHandlers(socket->getEventTarget());
+
+  handleClientAccepted(socket);
+}
+
+void ClientListener::handleOutboundFailed(IDataSocket *socket, const std::string &reason)
+{
+  if (m_outboundSocket != socket) {
+    return;
+  }
+
+  cancelConnectTimer();
+  m_outboundSocket = nullptr;
+  removeClientSocket(socket);
+
+  LOG_WARN(
+      "failed to connect to client '%s:%d': %s", m_address.getHostname().c_str(), m_address.getPort(), reason.c_str()
+  );
+  if (!m_stopped) {
+    scheduleReconnect(2.0);
+  }
+}
+
+void ClientListener::handleOutboundTimeout()
+{
+  cancelConnectTimer();
+  if (m_outboundSocket != nullptr) {
+    auto *socket = m_outboundSocket;
+    m_outboundSocket = nullptr;
+    removeClientSocket(socket);
+    LOG_WARN("timed out connecting to client '%s:%d'", m_address.getHostname().c_str(), m_address.getPort());
+  }
+  if (!m_stopped) {
+    scheduleReconnect(2.0);
+  }
+}
+
+void ClientListener::scheduleReconnect(double delaySeconds)
+{
+  if (!m_activeConnect || m_stopped || m_reconnectTimer != nullptr) {
+    return;
+  }
+  m_reconnectTimer = m_events->newOneShotTimer(delaySeconds, nullptr);
+  m_events->addHandler(EventTypes::Timer, m_reconnectTimer, [this](const auto &) {
+    cancelReconnectTimer();
+    connectToClient();
+  });
+}
+
+void ClientListener::cancelReconnectTimer()
+{
+  if (m_reconnectTimer != nullptr) {
+    m_events->removeHandler(EventTypes::Timer, m_reconnectTimer);
+    m_events->deleteTimer(m_reconnectTimer);
+    m_reconnectTimer = nullptr;
+  }
+}
+
+void ClientListener::cancelConnectTimer()
+{
+  if (m_connectTimer != nullptr) {
+    m_events->removeHandler(EventTypes::Timer, m_connectTimer);
+    m_events->deleteTimer(m_connectTimer);
+    m_connectTimer = nullptr;
   }
 }
 
@@ -238,6 +428,7 @@ void ClientListener::removeClientSocket(IDataSocket *socket)
 void ClientListener::cleanupListenSocket()
 {
   delete m_listen;
+  m_listen = nullptr;
 }
 
 void ClientListener::cleanupClientSockets()

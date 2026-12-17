@@ -92,6 +92,7 @@ private:
   bool m_suspended = false;
   Client *m_client = nullptr;
   deskflow::Computer *m_clientComputer = nullptr;
+  NetworkAddress m_listenAddress;
   QList<NetworkAddress> m_serverAddresses;
   size_t m_currentServerIndex = 0;
   size_t m_lastServerAddressIndex = 0;

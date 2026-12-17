@@ -50,45 +50,22 @@ ClientApp::ClientApp(IEventQueue *events, const QString &processName) : App(even
 
 void ClientApp::parseArgs()
 {
-  // save server addresses (comma-separated list supported)
-  if (const auto addressList = Settings::value(Settings::Client::RemoteHost).toString(); !addressList.isEmpty()) {
-    const int port = Settings::value(Settings::Core::Port).toInt();
-    const QStringList addresses = addressList.split(',', Qt::SkipEmptyParts);
-
-    for (const QString &addr : addresses) {
-      const QString trimmedAddr = addr.trimmed();
-      if (trimmedAddr.isEmpty()) {
-        continue;
-      }
-
-      try {
-        NetworkAddress netAddr(trimmedAddr.toStdString(), port);
-        netAddr.resolve();
-        m_serverAddresses.append(netAddr);
-        LOG_DEBUG("added server address: %s", qPrintable(trimmedAddr));
-      } catch (SocketAddressException &e) {
-        // allow an address that we can't look up if we're restartable.
-        // we'll try to resolve the address each time we connect to the
-        // server.  a bad port will never get better.
-        if (e.getError() == SocketAddressException::SocketError::BadPort) {
-          LOG_CRIT("%s: %s" BYE, qPrintable(processName()), e.what(), qPrintable(processName()));
-          bye(s_exitFailed);
-        } else {
-          // Still add it - we'll try to resolve later
-          NetworkAddress netAddr(trimmedAddr.toStdString(), port);
-          m_serverAddresses.append(netAddr);
-          LOG_WARN("could not resolve address '%s': %s (will retry later)", qPrintable(trimmedAddr), e.what());
-        }
-      }
-    }
-
-    if (m_serverAddresses.isEmpty()) {
-      LOG_CRIT("%s: no valid server addresses specified" BYE, qPrintable(processName()), qPrintable(processName()));
-      bye(s_exitFailed);
-    }
-
-    LOG_INFO("configured %zu server address(es)", static_cast<size_t>(m_serverAddresses.size()));
+  // Reverse connection mode: client listens locally for an incoming server connection.
+  const int port = Settings::value(Settings::Core::Port).toInt();
+  if (const auto iface = Settings::value(Settings::Core::Interface).toString().trimmed(); !iface.isEmpty()) {
+    m_listenAddress = NetworkAddress(iface.toStdString(), port);
+  } else {
+    m_listenAddress = NetworkAddress(port);
   }
+
+  try {
+    m_listenAddress.resolve();
+  } catch (SocketAddressException &e) {
+    LOG_CRIT("%s: %s" BYE, qPrintable(processName()), e.what(), qPrintable(processName()));
+    bye(s_exitFailed);
+  }
+
+  LOG_INFO("configured client listen address on port %d", port);
 }
 
 const char *ClientApp::daemonName() const
@@ -178,45 +155,33 @@ void ClientApp::handleClientConnected()
 
 void ClientApp::handleClientFailed(const Event &e)
 {
-  if ((++m_lastServerAddressIndex) < m_client->getLastResolvedAddressesCount()) {
-    // Try next resolved address for current hostname
-    std::unique_ptr<Client::FailInfo> info(static_cast<Client::FailInfo *>(e.getData()));
+  std::unique_ptr<Client::FailInfo> info(static_cast<Client::FailInfo *>(e.getData()));
+  LOG_WARN("client listener error: %s", qPrintable(info->m_what));
 
-    LOG_WARN("failed to connect to server=%s, trying next resolved address", qPrintable(info->m_what));
-    if (!m_suspended) {
-      scheduleClientRestart(retryTime());
-    }
-  } else {
-    // All resolved addresses exhausted, try next server in list
-    m_lastServerAddressIndex = 0;
-    tryNextServer();
+  if (m_client != nullptr && m_client->isListening()) {
+    ipcSendConnectionState(deskflow::core::ConnectionState::Listening);
+    return;
+  }
 
-    if (m_currentServerIndex == 0) {
-      // We've cycled through all servers, treat as refused
-      handleClientRefused(e);
-    } else {
-      std::unique_ptr<Client::FailInfo> info(static_cast<Client::FailInfo *>(e.getData()));
-      LOG_WARN("failed to connect to server=%s, trying next server in list", qPrintable(info->m_what));
-      if (!m_suspended) {
-        scheduleClientRestart(retryTime());
-      }
-    }
+  if (!m_suspended) {
+    scheduleClientRestart(retryTime());
+    m_retryCount++;
   }
 }
 
 void ClientApp::handleClientRefused(const Event &e)
 {
   std::unique_ptr<Client::FailInfo> info(static_cast<Client::FailInfo *>(e.getData()));
+  LOG_WARN("connection refused by server: %s", qPrintable(info->m_what));
 
-  if (!info->m_retry) {
-    LOG_ERR("failed to connect to server: %s", qPrintable(info->m_what));
-    getEvents()->addEvent(Event(EventTypes::Quit));
-  } else {
-    LOG_WARN("failed to connect to server: %s", qPrintable(info->m_what));
-    if (!m_suspended) {
-      scheduleClientRestart(retryTime());
-      m_retryCount++;
-    }
+  if (m_client != nullptr && m_client->isListening()) {
+    ipcSendConnectionState(deskflow::core::ConnectionState::Listening);
+    return;
+  }
+
+  if (!m_suspended) {
+    scheduleClientRestart(retryTime());
+    m_retryCount++;
   }
 }
 
@@ -224,6 +189,10 @@ void ClientApp::handleClientDisconnected()
 {
   m_retryCount = 0;
   LOG_DEBUG("disconnected from server");
+  if (m_client != nullptr && m_client->isListening()) {
+    ipcSendConnectionState(deskflow::core::ConnectionState::Listening);
+    return;
+  }
   ipcSendConnectionState(deskflow::core::ConnectionState::Disconnected);
   if (!m_suspended) {
     scheduleClientRestart(retryTime());
@@ -277,15 +246,13 @@ bool ClientApp::startClient()
     if (m_clientComputer == nullptr) {
       clientComputer = openClientComputer();
       m_client = openClient(
-          Settings::value(Settings::Core::ComputerName).toString().toStdString(), getCurrentServerAddress(),
-          clientComputer
+          Settings::value(Settings::Core::ComputerName).toString().toStdString(), m_listenAddress, clientComputer
       );
       m_clientComputer = clientComputer;
       LOG_INFO("started client");
     }
 
-    m_client->setServerAddress(getCurrentServerAddress());
-    m_client->connect(m_lastServerAddressIndex);
+    m_client->listen(m_listenAddress);
 
     return true;
   } catch (X11DisplayUnavailableException &e) {
@@ -385,7 +352,7 @@ void ClientApp::startNode()
 
 ISocketFactory *ClientApp::getSocketFactory() const
 {
-  return new TCPSocketFactory(getEvents(), getSocketMultiplexer());
+  return new TCPSocketFactory(getEvents(), getSocketMultiplexer(), true);
 }
 
 double ClientApp::retryTime() const

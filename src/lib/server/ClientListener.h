@@ -17,6 +17,7 @@
 
 class ClientProxy;
 class ClientProxyUnknown;
+class EventQueueTimer;
 class NetworkAddress;
 class IListenSocket;
 class ISocketFactory;
@@ -30,7 +31,7 @@ public:
   // The factories are adopted.
   ClientListener(
       const NetworkAddress &, std::unique_ptr<ISocketFactory> socketFactory, IEventQueue *events,
-      SecurityLevel securityLevel
+      SecurityLevel securityLevel, bool activeConnect = false
   );
   ClientListener(ClientListener const &) = delete;
   ClientListener(ClientListener &&) = delete;
@@ -43,6 +44,7 @@ public:
   //@{
 
   void setServer(Server *server);
+  void notifyClientDisconnected();
 
   //@}
 
@@ -62,6 +64,11 @@ public:
   {
     return m_server;
   }
+
+  bool isActiveConnect() const
+  {
+    return m_activeConnect;
+  }
   //@}
 
 private:
@@ -70,6 +77,15 @@ private:
   void handleClientAccepted(IDataSocket *socket);
   void handleUnknownClient(ClientProxyUnknown *unknownClient);
   void handleClientDisconnected(ClientProxy *client);
+
+  // active outbound connection helpers (reverse connection mode)
+  void connectToClient();
+  void handleOutboundConnected(IDataSocket *socket);
+  void handleOutboundFailed(IDataSocket *socket, const std::string &reason);
+  void handleOutboundTimeout();
+  void scheduleReconnect(double delaySeconds = 2.0);
+  void cancelReconnectTimer();
+  void cancelConnectTimer();
 
   void removeClientSocket(IDataSocket *socket);
   void cleanupListenSocket();
@@ -83,7 +99,7 @@ private:
   using WaitingClients = std::deque<ClientProxy *>;
   using ClientSockets = std::set<IDataSocket *>;
 
-  IListenSocket *m_listen;
+  IListenSocket *m_listen = nullptr;
   std::unique_ptr<ISocketFactory> m_socketFactory;
   NewClients m_newClients;
   WaitingClients m_waitingClients;
@@ -92,4 +108,9 @@ private:
   SecurityLevel m_securityLevel;
   ClientSockets m_clientSockets;
   NetworkAddress m_address;
+  bool m_activeConnect = false;
+  bool m_stopped = false;
+  IDataSocket *m_outboundSocket = nullptr;
+  EventQueueTimer *m_connectTimer = nullptr;
+  EventQueueTimer *m_reconnectTimer = nullptr;
 };

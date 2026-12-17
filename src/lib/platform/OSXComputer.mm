@@ -689,8 +689,8 @@ void OSXComputer::hideCursor()
 
 void OSXComputer::enable()
 {
-  // watch the clipboard
-  m_clipboardTimer = m_events->newTimer(1.0, nullptr);
+  // watch the clipboard (150ms interval for snappy real-time sync)
+  m_clipboardTimer = m_events->newTimer(0.15, nullptr);
   m_events->addHandler(EventTypes::Timer, m_clipboardTimer, [this](const auto &) { checkClipboards(); });
 
   m_axTimer = m_events->newTimer(1.0, nullptr);
@@ -833,11 +833,20 @@ void OSXComputer::leave()
   m_isOnComputer = false;
 }
 
-bool OSXComputer::setClipboard(ClipboardID, const IClipboard *src)
+bool OSXComputer::setClipboard(ClipboardID id, const IClipboard *src)
 {
+  if (id != kClipboardClipboard) {
+    return true;
+  }
   if (src != nullptr) {
     LOG_DEBUG("setting clipboard");
     Clipboard::copy(&m_pasteboard, src);
+    // Consume our own kPasteboardModified flag and remember content so we never echo it back
+    m_pasteboard.synchronize();
+    m_pasteboard.rememberContent();
+  } else {
+    // another computer took the clipboard: copying the same text here again is a real copy
+    m_pasteboard.forgetContent();
   }
   return true;
 }
@@ -845,10 +854,9 @@ bool OSXComputer::setClipboard(ClipboardID, const IClipboard *src)
 void OSXComputer::checkClipboards()
 {
   LOG_VERBOSE("checking clipboard");
-  if (m_pasteboard.synchronize()) {
+  if (m_pasteboard.hasNewContent()) {
     LOG_DEBUG("clipboard changed");
     sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
-    sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardSelection);
   }
 }
 

@@ -19,7 +19,7 @@ class SecureListenSocket : public TCPListenSocket
 public:
   SecureListenSocket(
       IEventQueue *events, SocketMultiplexer *socketMultiplexer, IArchNetwork::AddressFamily family,
-      SecurityLevel securityLevel = SecurityLevel::PlainText
+      SecurityLevel securityLevel = SecurityLevel::PlainText, bool tlsAsServer = true
   );
 
   // IListenSocket overrides
@@ -27,4 +27,5 @@ public:
 
 private:
   const SecurityLevel m_securityLevel;
+  const bool m_tlsAsServer;
 };

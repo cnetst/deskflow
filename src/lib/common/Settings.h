@@ -116,7 +116,9 @@ public:
     inline static const auto GridWidth = QStringLiteral("server/gridWidth");
     inline static const auto Heartbeat = QStringLiteral("server/heartbeat");
     inline static const auto Protocol = QStringLiteral("server/protocol");
+    inline static const auto RecentRemoteClients = QStringLiteral("server/recentRemoteClients");
     inline static const auto RelativeMouseMoves = QStringLiteral("server/relativeMouseMoves");
+    inline static const auto RemoteClient = QStringLiteral("server/remoteClient");
     inline static const auto SwitchDelay = QStringLiteral("server/switchDelay");
     inline static const auto SwitchDoubleTap = QStringLiteral("server/switchDoubleTap");
     inline static const auto Win32KeepForeground = QStringLiteral("server/win32KeepForeground");
@@ -333,7 +335,9 @@ private:
     , Server::GridWidth
     , Server::Heartbeat
     , Server::Protocol
+    , Server::RecentRemoteClients
     , Server::RelativeMouseMoves
+    , Server::RemoteClient
     , Server::SwitchDelay
     , Server::SwitchDoubleTap
     , Server::Win32KeepForeground

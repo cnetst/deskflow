@@ -26,6 +26,7 @@ class Computer;
 }
 class ServerProxy;
 class IDataSocket;
+class IListenSocket;
 class ISocketFactory;
 namespace deskflow {
 class IStream;
@@ -111,6 +112,7 @@ public:
   the client is trying to connect or is already connected.
   */
   void connect(size_t addressIndex = 0);
+  void listen(const NetworkAddress &listenAddress);
   void setServerAddress(const NetworkAddress &address);
 
   //! Disconnect
@@ -148,6 +150,7 @@ public:
   the server.
   */
   bool isConnecting() const;
+  bool isListening() const;
 
   //! Get address of server
   /*!
@@ -198,13 +201,16 @@ private:
   void setupConnecting();
   void setupConnection();
   bool setupComputer(int16_t protocolMinor);
-  void setupTimer();
+  void setupTimer(double timeout = 2.0);
   void cleanup();
+  void cleanupListen();
   void cleanupConnecting();
   void cleanupConnection();
   void cleanupComputer();
   void cleanupTimer();
   void cleanupStream();
+  void handleServerConnecting();
+  void handleAcceptedConnectionFailed();
   void handleConnected();
   void handleConnectionFailed(const Event &event);
   void handleConnectTimeout();
@@ -222,7 +228,9 @@ private:
 private:
   std::string m_name;
   NetworkAddress m_serverAddress;
+  NetworkAddress m_listenAddress;
   ISocketFactory *m_socketFactory = nullptr;
+  IListenSocket *m_listen = nullptr;
   deskflow::Computer *m_computer = nullptr;
   deskflow::IStream *m_stream = nullptr;
   EventQueueTimer *m_timer = nullptr;
@@ -231,6 +239,7 @@ private:
   bool m_active = false;
   bool m_suspended = false;
   bool m_connectOnResume = false;
+  bool m_listenOnResume = false;
   bool m_ownClipboard[kClipboardEnd];
   bool m_sentClipboard[kClipboardEnd];
   IClipboard::Time m_timeClipboard[kClipboardEnd];

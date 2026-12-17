@@ -1,0 +1,105 @@
+# Custom fast CI workflow for Windows x64 + macOS arm64 builds on fork branches.
+
+name: Build Windows & macOS
+
+on:
+  push:
+    branches:
+      - "custom/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GIT_SHA: ${{ github.sha }}
+  PACKAGE_PREFIX: "deskflow"
+  PACKAGE_PATH: ./dist
+  CMAKE_CONFIGURE: "cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DSKIP_BUILD_TESTS=ON -DCMAKE_COMPILE_WARNING_AS_ERROR=ON"
+
+jobs:
+  build:
+    name: ${{ matrix.target.name }}
+    runs-on: ${{ matrix.target.runs-on }}
+    timeout-minutes: ${{ matrix.target.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - name: "windows-2022-x64"
+            runs-on: "windows-2022"
+            timeout: 30
+            config-args: "-G Ninja"
+            vcpkg-triplet: x64-windows-release
+            arch: "amd64"
+            qt-version: 6.12
+
+          - name: "macos-arm64"
+            runs-on: macos-15
+            timeout: 25
+            qt-version: 6.12
+            config-args: '-DCMAKE_OSX_ARCHITECTURES="arm64" -DCMAKE_OSX_DEPLOYMENT_TARGET=14'
+
+    steps:
+      - name: Fancy Checkout
+        uses: sithlord48/fancy-checkout@v2
+
+      - name: Setup VC++ environment
+        if: ${{ runner.os == 'Windows' }}
+        uses: TheMrMilchmann/setup-msvc-dev@v4
+        with:
+          arch: ${{ matrix.target.arch }}
+          spectre: true
+
+      - name: Install dependencies
+        id: get-deps
+        uses: ./.github/actions/install-dependencies
+        with:
+          qt-version: ${{ matrix.target.qt-version }}
+          vcpkg-triplet: ${{ matrix.target.vcpkg-triplet }}
+
+      - name: Get version
+        uses: ./.github/actions/get-version
+
+      - name: Configure
+        run: ${{ env.CMAKE_CONFIGURE }} ${{ matrix.target.config-args }} ${{ steps.get-deps.outputs.vcpkg-cmake-config }} -DPACKAGE_VERSION_LABEL="${{ env.DESKFLOW_PACKAGE_VERSION }}-custom"
+
+      - name: Build & Package
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" != "macOS" ]; then
+            cmake --build build --config Release -j8 --target package
+          else
+            cmake --build build --config Release -j8
+            packaged=false
+            for i in $(seq 1 5); do
+              if cmake --build build --config Release -j8 --target package; then
+                echo "Package successful"
+                packaged=true
+                break
+              else
+                echo "Package attempt $i failed"
+                sleep 1
+              fi
+            done
+            if [ "$packaged" != true ]; then
+              echo "Packaging failed after $i attempts" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Tests
+        uses: ./.github/actions/run-tests
+        timeout-minutes: 5
+        with:
+          job: ${{ matrix.target.name }}
+
+      - name: Test package
+        uses: ./.github/actions/test-package
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ env.PACKAGE_PREFIX }}-${{ matrix.target.name }}
+          path: ${{ github.workspace }}/build/deskflow[-_]*.*

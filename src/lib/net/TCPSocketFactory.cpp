@@ -16,9 +16,10 @@
 // TCPSocketFactory
 //
 
-TCPSocketFactory::TCPSocketFactory(IEventQueue *events, SocketMultiplexer *socketMultiplexer)
+TCPSocketFactory::TCPSocketFactory(IEventQueue *events, SocketMultiplexer *socketMultiplexer, bool reverseTlsRole)
     : m_events(events),
-      m_socketMultiplexer(socketMultiplexer)
+      m_socketMultiplexer(socketMultiplexer),
+      m_reverseTlsRole(reverseTlsRole)
 {
   // do nothing
 }
@@ -27,7 +28,7 @@ IDataSocket *TCPSocketFactory::create(IArchNetwork::AddressFamily family, Securi
 {
   if (securityLevel != SecurityLevel::PlainText) {
     auto *secureSocket = new SecureSocket(m_events, m_socketMultiplexer, family, securityLevel);
-    secureSocket->initSsl(false);
+    secureSocket->initSsl(m_reverseTlsRole);
     return secureSocket;
   } else {
     return new TCPSocket(m_events, m_socketMultiplexer, family);
@@ -38,7 +39,7 @@ IListenSocket *TCPSocketFactory::createListen(IArchNetwork::AddressFamily family
 {
   IListenSocket *socket = nullptr;
   if (securityLevel != SecurityLevel::PlainText) {
-    socket = new SecureListenSocket(m_events, m_socketMultiplexer, family, securityLevel);
+    socket = new SecureListenSocket(m_events, m_socketMultiplexer, family, securityLevel, !m_reverseTlsRole);
   } else {
     socket = new TCPListenSocket(m_events, m_socketMultiplexer, family);
   }

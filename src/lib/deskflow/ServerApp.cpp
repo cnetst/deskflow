@@ -63,10 +63,32 @@ ServerApp::ServerApp(IEventQueue *events, const QString &processName) : App(even
 
 void ServerApp::parseArgs()
 {
+  const int port = Settings::value(Settings::Core::Port).toInt();
+
+  if (const auto remoteClient = Settings::value(Settings::Server::RemoteClient).toString().trimmed();
+      !remoteClient.isEmpty()) {
+    m_remoteClientMode = true;
+    try {
+      *m_remoteClientAddress = NetworkAddress(remoteClient.toStdString(), port);
+      m_remoteClientAddress->resolve();
+      LOG_INFO("configured reverse target client: %s", qPrintable(remoteClient));
+    } catch (SocketAddressException &e) {
+      if (e.getError() == SocketAddressException::SocketError::BadPort) {
+        LOG_CRIT("%s: %s" BYE, qPrintable(processName()), e.what(), qPrintable(processName()));
+        bye(s_exitArgs);
+      } else {
+        *m_remoteClientAddress = NetworkAddress(remoteClient.toStdString(), port);
+        LOG_WARN("could not resolve client address '%s': %s (will retry later)", qPrintable(remoteClient), e.what());
+      }
+    }
+    return;
+  }
+
+  m_remoteClientMode = false;
   if (const auto address = Settings::value(Settings::Core::Interface).toString(); !address.isEmpty()) {
-    *m_deskflowAddress = NetworkAddress(address.toStdString(), Settings::value(Settings::Core::Port).toInt());
+    *m_deskflowAddress = NetworkAddress(address.toStdString(), port);
   } else {
-    *m_deskflowAddress = NetworkAddress(Settings::value(Settings::Core::Port).toInt());
+    *m_deskflowAddress = NetworkAddress(port);
   }
 
   try {
@@ -368,13 +390,19 @@ bool ServerApp::startServer()
 
   ClientListener *listener = nullptr;
   try {
-    listener = openClientListener(m_config->getDeskflowAddress());
+    const auto &targetAddress = m_remoteClientMode ? *m_remoteClientAddress : m_config->getDeskflowAddress();
+    listener = openClientListener(targetAddress);
     m_server = openServer(*m_config, m_primaryClient);
     listener->setServer(m_server);
     m_server->setListener(listener);
     m_listener = listener;
-    LOG_DEBUG("started server, waiting for clients");
-    ipcSendConnectionState(deskflow::core::ConnectionState::Listening);
+    if (m_remoteClientMode) {
+      LOG_DEBUG("started server, connecting to client");
+      ipcSendConnectionState(deskflow::core::ConnectionState::Connecting);
+    } else {
+      LOG_DEBUG("started server, waiting for clients");
+      ipcSendConnectionState(deskflow::core::ConnectionState::Listening);
+    }
     m_serverState = Started;
     return true;
   } catch (SocketAddressInUseException &e) {
@@ -452,7 +480,8 @@ ClientListener *ServerApp::openClientListener(const NetworkAddress &address)
     }
   }
 
-  auto *listen = new ClientListener(getAddress(address), getSocketFactory(), getEvents(), securityLevel);
+  auto *listen =
+      new ClientListener(getAddress(address), getSocketFactory(), getEvents(), securityLevel, m_remoteClientMode);
 
   getEvents()->addHandler(EventTypes::ClientListenerAccepted, listen, [this, listen](const auto &e) {
     handleClientConnected(e, listen);
@@ -484,7 +513,7 @@ void ServerApp::handleComputerSwitched() const
 
 std::unique_ptr<ISocketFactory> ServerApp::getSocketFactory() const
 {
-  return std::make_unique<TCPSocketFactory>(getEvents(), getSocketMultiplexer());
+  return std::make_unique<TCPSocketFactory>(getEvents(), getSocketMultiplexer(), m_remoteClientMode);
 }
 
 NetworkAddress ServerApp::getAddress(const NetworkAddress &address) const
@@ -574,12 +603,14 @@ int ServerApp::runInner(StartupFunc startup)
 {
   // general initialization
   m_deskflowAddress = new NetworkAddress;
+  m_remoteClientAddress = new NetworkAddress;
   m_config = std::make_shared<Config>(getEvents());
 
   // run
   int result = startup();
 
   delete m_deskflowAddress;
+  delete m_remoteClientAddress;
   return result;
 }
 

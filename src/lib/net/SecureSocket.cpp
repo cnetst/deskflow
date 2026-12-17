@@ -71,6 +71,7 @@ SecureSocket::~SecureSocket()
 
 void SecureSocket::close()
 {
+  getEvents()->removeHandler(EventTypes::DataSocketConnected, getEventTarget());
   freeSSL();
   TCPSocket::close();
 }
@@ -86,11 +87,17 @@ void SecureSocket::connect(const NetworkAddress &addr)
 ISocketMultiplexerJob *SecureSocket::newJob()
 {
   // after TCP connection is established, SecureSocket will pick up
-  // connected event and do secureConnect. However, we must ensure
+  // connected event and do secureConnect (or secureAccept when TLS server
+  // initiates the TCP connection in reverse mode). However, we must ensure
   // that the multiplexer has a job to actually detect that connection.
   if (isConnected() && !m_secureReady) {
     if (m_ssl && m_ssl->m_ssl) {
       // we are in the middle of a secure handshake
+      if (m_isServer) {
+        return new TSocketMultiplexerMethodJob<SecureSocket>(
+            this, &SecureSocket::serviceAccept, getSocket(), isReadable(), isWritable()
+        );
+      }
       return new TSocketMultiplexerMethodJob<SecureSocket>(
           this, &SecureSocket::serviceConnect, getSocket(), isReadable(), isWritable()
       );
@@ -285,6 +292,7 @@ void SecureSocket::initSsl(bool server)
 {
   std::scoped_lock ssl_lock{ssl_mutex_};
 
+  m_isServer = server;
   m_ssl = std::make_unique<Ssl>();
 
   initContext(server);
@@ -732,9 +740,20 @@ ISocketMultiplexerJob *SecureSocket::serviceAccept(ISocketMultiplexerJob *const,
 
 void SecureSocket::handleTCPConnected(const Event &)
 {
+  getEvents()->removeHandler(EventTypes::DataSocketConnected, getEventTarget());
   if (getSocket() == nullptr) {
     LOG_DEBUG("disregarding stale connect event");
     return;
   }
-  secureConnect();
+  if (m_isServer) {
+    if (!loadCertificate(Settings::value(Settings::Security::Certificate).toString())) {
+      LOG_ERR("could not load server certificate");
+      disconnect();
+      sendEvent(EventTypes::ClientListenerDisconnectedOnAccept);
+      return;
+    }
+    secureAccept();
+  } else {
+    secureConnect();
+  }
 }
