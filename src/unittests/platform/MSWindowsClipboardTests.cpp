@@ -168,8 +168,10 @@ void MSWindowsClipboardTests::normalisesMalformedMacBitmap()
 
 void MSWindowsClipboardTests::preservesHealthyMacV5Bitmap()
 {
-  // A complete 1x1 top-down macOS V5 DIB with BGRA colour masks and one pixel.
+  // A complete 1x1 top-down macOS V5 DIB with BGRA colour masks and one pixel
+  // should be normalised to a canonical bottom-up BI_RGB BITMAPINFOHEADER DIB for Windows apps.
   constexpr qsizetype headerSize = sizeof(BITMAPV5HEADER);
+  constexpr qsizetype infoHeaderSize = sizeof(BITMAPINFOHEADER);
   std::string dib(headerSize + 4, '\0');
   auto *raw = reinterpret_cast<quint8 *>(&dib[0]);
   qToLittleEndian<quint32>(headerSize, raw);
@@ -190,10 +192,16 @@ void MSWindowsClipboardTests::preservesHealthyMacV5Bitmap()
   MSWindowsClipboardBitmapConverter converter;
   const auto handle = converter.fromIClipboard(dib);
   QVERIFY(handle != nullptr);
-  QCOMPARE(GlobalSize(handle), SIZE_T(dib.size()));
-  const auto *result = static_cast<const char *>(GlobalLock(handle));
+  QCOMPARE(GlobalSize(handle), SIZE_T(infoHeaderSize + 4));
+  const auto *result = static_cast<const quint8 *>(GlobalLock(handle));
   QVERIFY(result != nullptr);
-  QCOMPARE(std::string(result, GlobalSize(handle)), dib);
+  QCOMPARE(qFromLittleEndian<quint32>(result), quint32(infoHeaderSize));
+  QCOMPARE(qFromLittleEndian<qint32>(result + 8), qint32(1));
+  QCOMPARE(qFromLittleEndian<quint32>(result + 16), quint32(BI_RGB));
+  QCOMPARE(result[infoHeaderSize], quint8(0x12));
+  QCOMPARE(result[infoHeaderSize + 1], quint8(0x34));
+  QCOMPARE(result[infoHeaderSize + 2], quint8(0x56));
+  QCOMPARE(result[infoHeaderSize + 3], quint8(0x78));
   GlobalUnlock(handle);
   GlobalFree(handle);
 }
