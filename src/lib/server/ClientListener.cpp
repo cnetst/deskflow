@@ -78,7 +78,8 @@ void ClientListener::notifyClientDisconnected()
   if (!m_activeConnect || m_stopped) {
     return;
   }
-  if (m_server != nullptr && m_server->getNumClients() == 0) {
+  // m_server->getNumClients() includes the primary (server) computer itself, so <= 1 means no remote clients.
+  if (m_server != nullptr && m_server->getNumClients() <= 1) {
     ipcSendConnectionState(deskflow::core::ConnectionState::Connecting);
     scheduleReconnect(2.0);
   }
@@ -270,7 +271,8 @@ void ClientListener::connectToClient()
   if (!m_activeConnect || m_stopped || m_outboundSocket != nullptr || !m_newClients.empty()) {
     return;
   }
-  if (m_server != nullptr && m_server->getNumClients() > 0) {
+  // m_server->getNumClients() includes the primary (server) computer itself, so > 1 means a remote client is connected.
+  if (m_server != nullptr && m_server->getNumClients() > 1) {
     return;
   }
 
@@ -395,8 +397,10 @@ void ClientListener::scheduleReconnect(double delaySeconds)
   }
   m_reconnectTimer = m_events->newOneShotTimer(delaySeconds, nullptr);
   m_events->addHandler(EventTypes::Timer, m_reconnectTimer, [this](const auto &) {
-    cancelReconnectTimer();
-    connectToClient();
+    // Copy `this` to stack before cancelReconnectTimer() destroys this lambda closure.
+    ClientListener *self = this;
+    self->cancelReconnectTimer();
+    self->connectToClient();
   });
 }
 
