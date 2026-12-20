@@ -19,6 +19,7 @@
 #include <mach/mach_interface.h>
 #include <mach/mach_port.h>
 
+#include <atomic>
 #include <bitset>
 #include <map>
 #include <memory>
@@ -159,6 +160,13 @@ private:
   void handleConfirmSleep(const Event &event);
 
   bool checkAXPermissions();
+  void syncScreenLockState();
+  void handleScreenLockChanged(bool locked);
+  void requestReturnToPrimary(const char *reason);
+  static void screenLockCallback(
+      CFNotificationCenterRef center, void *observer, CFNotificationName name, const void *object,
+      CFDictionaryRef userInfo
+  );
 
   // global hotkey operating mode
   static bool isGlobalHotKeyOperatingModeAvailable();
@@ -222,7 +230,11 @@ private:
   bool m_isPrimary;
 
   // true if mouse has entered the screen
-  bool m_isOnComputer;
+  std::atomic<bool> m_isOnComputer;
+  // true while macOS session screen is locked (loginwindow)
+  std::atomic<bool> m_screenLocked{false};
+  // deduplicates PrimaryReturnToPrimary events until enter() completes
+  std::atomic<bool> m_returnToPrimaryPending{false};
 
   // the display
   CGDirectDisplayID m_displayID;

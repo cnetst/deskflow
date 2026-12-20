@@ -117,6 +117,10 @@ Server::Server(ServerConfig &config, PrimaryClient *primaryClient, deskflow::Com
       EventTypes::PrimaryScreenSaverDeactivated, m_primaryClient->getEventTarget(),
       [this](const auto &) { onScreensaver(false); }
   );
+  m_events->addHandler(
+      EventTypes::PrimaryReturnToPrimary, m_primaryClient->getEventTarget(),
+      [this](const auto &) { onReturnToPrimary(); }
+  );
   m_events->addHandler(EventTypes::ServerSwitchToComputer, m_inputFilter, [this](const auto &e) {
     handleSwitchToComputerEvent(e);
   });
@@ -183,6 +187,7 @@ Server::~Server()
   m_events->removeHandler(PrimaryComputerWheel, m_primaryClient->getEventTarget());
   m_events->removeHandler(PrimaryScreenSaverActivated, m_primaryClient->getEventTarget());
   m_events->removeHandler(PrimaryScreenSaverDeactivated, m_primaryClient->getEventTarget());
+  m_events->removeHandler(PrimaryReturnToPrimary, m_primaryClient->getEventTarget());
   m_events->removeHandler(PrimaryComputerFakeInputBegin, m_inputFilter);
   m_events->removeHandler(PrimaryComputerFakeInputEnd, m_inputFilter);
   m_events->removeHandler(Timer, this);
@@ -1582,6 +1587,20 @@ void Server::onScreensaver(bool activated)
   for (ClientList::const_iterator index = m_clients.begin(); index != m_clients.end(); ++index) {
     BaseClientProxy *client = index->second;
     client->screensaver(activated);
+  }
+}
+
+void Server::onReturnToPrimary()
+{
+  // Clear any saved screensaver target so unlocking never jumps back to a secondary screen.
+  m_activeSaver = nullptr;
+
+  if (m_active != m_primaryClient) {
+    int32_t x = 0;
+    int32_t y = 0;
+    m_primaryClient->getCursorCenter(x, y);
+    LOG_INFO("returning focus to primary computer \"%s\"", getName(m_primaryClient).c_str());
+    switchComputer(m_primaryClient, x, y, false);
   }
 }
 

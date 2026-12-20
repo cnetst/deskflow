@@ -40,6 +40,8 @@
 #include <libproc.h>
 #include <mach-o/dyld.h>
 #include <math.h>
+#include <mutex>
+#include <string_view>
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -69,6 +71,50 @@ static inline bool needsEventNumber()
 
 int getSecureInputEventPID();
 std::string getProcessName(int pid);
+
+namespace {
+
+std::mutex s_lockObserverMutex;
+OSXComputer *s_lockObserverComputer = nullptr;
+
+bool isSessionScreenLocked()
+{
+  CFDictionaryRef sessionDict = CGSessionCopyCurrentDictionary();
+  if (sessionDict == nullptr) {
+    return false;
+  }
+  bool locked = false;
+  const void *value = CFDictionaryGetValue(sessionDict, CFSTR("CGSSessionScreenIsLocked"));
+  if (value != nullptr && CFGetTypeID(value) == CFBooleanGetTypeID()) {
+    locked = CFBooleanGetValue(static_cast<CFBooleanRef>(value));
+  }
+  CFRelease(sessionDict);
+  return locked;
+}
+
+bool isRemoteDesktopProcess(int pid)
+{
+  if (pid <= 0) {
+    return false;
+  }
+  static thread_local int s_cachedPid = 0;
+  static thread_local bool s_cachedIsRemote = false;
+  if (pid == s_cachedPid) {
+    return s_cachedIsRemote;
+  }
+  char buf[128] = {};
+  if (proc_name(pid, buf, sizeof(buf)) <= 0) {
+    return false;
+  }
+  const std::string_view name(buf);
+  const bool isRemote = (name == "UURemoteServer" || name == "UURemote" || name == "screensharingd" ||
+                         name == "ScreensharingAgent" || name == "ToDesk_Service" || name == "RustDesk");
+  s_cachedPid = pid;
+  s_cachedIsRemote = isRemote;
+  return isRemote;
+}
+
+} // namespace
 
 // TODO: upgrade deprecated function usage in these functions.
 void setZeroSuppressionInterval();
@@ -694,9 +740,29 @@ void OSXComputer::enable()
   m_events->addHandler(EventTypes::Timer, m_clipboardTimer, [this](const auto &) { checkClipboards(); });
 
   m_axTimer = m_events->newTimer(1.0, nullptr);
-  m_events->addHandler(EventTypes::Timer, m_axTimer, [this](const auto &) { checkAXPermissions(); });
+  m_events->addHandler(EventTypes::Timer, m_axTimer, [this](const auto &) {
+    if (checkAXPermissions() && m_isPrimary) {
+      syncScreenLockState();
+    }
+  });
 
   if (m_isPrimary) {
+    m_screenLocked.store(isSessionScreenLocked(), std::memory_order_release);
+    m_returnToPrimaryPending.store(false, std::memory_order_release);
+    {
+      std::scoped_lock lock(s_lockObserverMutex);
+      s_lockObserverComputer = this;
+    }
+    CFNotificationCenterRef distCenter = CFNotificationCenterGetDistributedCenter();
+    CFNotificationCenterAddObserver(
+        distCenter, this, screenLockCallback, CFSTR("com.apple.screenIsLocked"), nullptr,
+        CFNotificationSuspensionBehaviorDeliverImmediately
+    );
+    CFNotificationCenterAddObserver(
+        distCenter, this, screenLockCallback, CFSTR("com.apple.screenIsUnlocked"), nullptr,
+        CFNotificationSuspensionBehaviorDeliverImmediately
+    );
+
     // FIXME -- start watching jump zones
 
     // kCGEventTapOptionDefault = 0x00000000 (Missing in 10.4, so specified literally)
@@ -748,6 +814,17 @@ void OSXComputer::enable()
 
 void OSXComputer::disable()
 {
+  if (m_isPrimary) {
+    CFNotificationCenterRef distCenter = CFNotificationCenterGetDistributedCenter();
+    CFNotificationCenterRemoveObserver(distCenter, this, CFSTR("com.apple.screenIsLocked"), nullptr);
+    CFNotificationCenterRemoveObserver(distCenter, this, CFSTR("com.apple.screenIsUnlocked"), nullptr);
+    std::scoped_lock lock(s_lockObserverMutex);
+    if (s_lockObserverComputer == this) {
+      s_lockObserverComputer = nullptr;
+    }
+  }
+  m_returnToPrimaryPending.store(false, std::memory_order_release);
+
   showCursor();
 
   // FIXME -- stop watching jump zones, stop capturing input
@@ -789,7 +866,8 @@ void OSXComputer::disable()
 
 void OSXComputer::enter()
 {
-  m_isOnComputer = true;
+  m_isOnComputer.store(true, std::memory_order_release);
+  m_returnToPrimaryPending.store(false, std::memory_order_release);
   showCursor();
 
   if (m_isPrimary) {
@@ -813,6 +891,11 @@ void OSXComputer::enter()
 
 bool OSXComputer::canLeave()
 {
+  if (m_isPrimary && (m_screenLocked.load(std::memory_order_acquire) || isSessionScreenLocked())) {
+    m_screenLocked.store(true, std::memory_order_release);
+    LOG_DEBUG("refusing to leave primary computer while macOS screen is locked");
+    return false;
+  }
   return true;
 }
 
@@ -830,7 +913,8 @@ void OSXComputer::leave()
   }
 
   // now off computer
-  m_isOnComputer = false;
+  m_isOnComputer.store(false, std::memory_order_release);
+  m_returnToPrimaryPending.store(false, std::memory_order_release);
 }
 
 bool OSXComputer::setClipboard(ClipboardID id, const IClipboard *src)
@@ -995,7 +1079,7 @@ void OSXComputer::handleSystemEvent(const Event &event)
 
 bool OSXComputer::onMouseMove(CGEventRef event)
 {
-  if (m_isOnComputer) {
+  if (m_isOnComputer.load(std::memory_order_acquire)) {
     // motion on primary computer.  the event may have been queued a while, so
     // query the live cursor position rather than the stale event position.
     CGEventRef posEvent = CGEventCreate(NULL);
@@ -1535,6 +1619,50 @@ bool OSXComputer::checkAXPermissions()
   return false;
 }
 
+void OSXComputer::screenLockCallback(
+    CFNotificationCenterRef, void *observer, CFNotificationName name, const void *, CFDictionaryRef
+)
+{
+  const bool locked = (name != nullptr && CFEqual(name, CFSTR("com.apple.screenIsLocked")));
+  std::scoped_lock lock(s_lockObserverMutex);
+  if (s_lockObserverComputer != nullptr && s_lockObserverComputer == observer) {
+    s_lockObserverComputer->handleScreenLockChanged(locked);
+  }
+}
+
+void OSXComputer::syncScreenLockState()
+{
+  const bool locked = isSessionScreenLocked();
+  if (locked != m_screenLocked.load(std::memory_order_acquire) ||
+      (locked && !m_isOnComputer.load(std::memory_order_acquire))) {
+    handleScreenLockChanged(locked);
+  }
+}
+
+void OSXComputer::handleScreenLockChanged(bool locked)
+{
+  const bool prev = m_screenLocked.exchange(locked, std::memory_order_acq_rel);
+  if (locked) {
+    if (!prev) {
+      LOG_INFO("macOS screen locked");
+    }
+    requestReturnToPrimary("macOS screen locked");
+  } else if (prev) {
+    LOG_INFO("macOS screen unlocked");
+  }
+}
+
+void OSXComputer::requestReturnToPrimary(const char *reason)
+{
+  if (!m_isPrimary || m_isOnComputer.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (!m_returnToPrimaryPending.exchange(true, std::memory_order_acq_rel)) {
+    LOG_INFO("%s; returning focus to primary macOS computer", reason);
+    sendEvent(EventTypes::PrimaryReturnToPrimary);
+  }
+}
+
 #pragma mark -
 
 //
@@ -1686,6 +1814,34 @@ CGEventRef OSXComputer::handleCGInputEvent(CGEventTapProxy proxy, CGEventType ty
 {
   OSXComputer *computer = (OSXComputer *)refcon;
 
+  if (type == kCGEventTapDisabledByTimeout) {
+    // Re-enable our event-tap if we still have accessibility permissions
+    if (computer->checkAXPermissions()) {
+      CGEventTapEnable(computer->m_eventTapPort, true);
+      LOG_INFO("quartz event tap was disabled by timeout, re-enabling");
+    }
+    return event;
+  }
+  if (type == kCGEventTapDisabledByUserInput) {
+    LOG_ERR("quartz event tap was disabled by user input");
+    return event;
+  }
+
+  // Never intercept or swallow local input while macOS is on the lock screen.
+  if (computer->m_screenLocked.load(std::memory_order_acquire)) {
+    computer->requestReturnToPrimary("input received while macOS screen is locked");
+    return event;
+  }
+
+  // Never swallow events injected by remote desktop servers (e.g. UU Remote):
+  // if focus was left on a secondary screen, immediately return focus to macOS
+  // and pass the event straight through without triggering edge-switches.
+  const int sourcePid = static_cast<int>(CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID));
+  if (sourcePid > 0 && isRemoteDesktopProcess(sourcePid)) {
+    computer->requestReturnToPrimary("remote desktop input detected");
+    return event;
+  }
+
   switch (type) {
   case kCGEventLeftMouseDown:
   case kCGEventRightMouseDown:
@@ -1716,16 +1872,6 @@ CGEventRef OSXComputer::handleCGInputEvent(CGEventTapProxy proxy, CGEventType ty
   case kCGEventFlagsChanged:
     computer->onKey(event);
     break;
-  case kCGEventTapDisabledByTimeout:
-    // Re-enable our event-tap if we still have accessibility permissions
-    if (computer->checkAXPermissions()) {
-      CGEventTapEnable(computer->m_eventTapPort, true);
-      LOG_INFO("quartz event tap was disabled by timeout, re-enabling");
-    }
-    break;
-  case kCGEventTapDisabledByUserInput:
-    LOG_ERR("quartz event tap was disabled by user input");
-    break;
   case NX_NULLEVENT:
     break;
   default:
@@ -1743,7 +1889,7 @@ CGEventRef OSXComputer::handleCGInputEvent(CGEventTapProxy proxy, CGEventType ty
     LOG_VERBOSE("unknown quartz event type: 0x%02x", type);
   }
 
-  if (computer->m_isOnComputer) {
+  if (computer->m_isOnComputer.load(std::memory_order_acquire)) {
     return event;
   } else {
     return nullptr;
